@@ -24,3 +24,11 @@ venv/
 data/enwiki/
 *.emb.json
 *.needles.json
+
+# Data placed by hand or left by an interrupted setup.py
+data/*.xml
+data/*.zip
+
+# Test coverage
+.coverage
+htmlcov/

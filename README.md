@@ -15,7 +15,23 @@ from qa_agent import answer
 
 answer("What do the Norathi people call the Aethermist Valley?", "../data/enwiki/enwiki-1gb.xml")
 # "Skyfather's Breath"
+
+from qa_agent import answer_detailed
+
+answer_detailed("What is the current population estimate of the Aurora Wolf?", "../data/enwiki/enwiki-1gb.xml")
+# AnswerResult(text="I don't know", mode="abstain", error=None, degraded=False)
 ```
+
+`answer()` keeps the task's contract: it returns a string and never raises. `answer_detailed()` returns the same text plus how it was produced, so a broken pipeline can't pass for a real "I don't know":
+
+| `mode` | Meaning |
+|---|---|
+| `rag` | Answered from retrieved evidence. |
+| `full_context` | Answered by the all-pages fallback. |
+| `abstain` | The fallback ran and found no supported answer. |
+| `error` | A stage raised and no stage produced an answer. |
+
+`error` names the first failure (for example `rag: RateLimitError 429`) even when a later stage recovered, and `degraded` is true when ranking ran on BM25 alone. `answer()` prints a one-line `[answer] …` warning to stderr whenever `error` is set.
 
 | Type | Question | Answer |
 |---|---|---|
@@ -49,13 +65,13 @@ Plausible wrong answers sit one hop off: 1934 (a different school on the same is
 `answer()` lives in `src/qa_agent.py` and is self-contained: it imports nothing else from this repo.
 
 1. **Corpus.** Extract the fictional pages, clean the wikitext (infobox rendered as `key: value` lines, references removed), and chunk by section.
-2. **Recall.** BM25 plus `text-embedding-3-small`, fused with reciprocal rank fusion. Embeddings are cached on disk; if they fail, ranking falls back to BM25 alone.
-3. **Multi-hop loop, up to 4 hops.** A planner call reads the evidence so far, states what is established and what is missing, and names the next entity or query.
+2. **Recall.** BM25 plus `text-embedding-3-small`, fused with reciprocal rank fusion. Embeddings are cached on disk; if they fail, ranking falls back to BM25 alone, the result is marked `degraded`, and the "nothing matched" signal is switched off, since BM25 alone can't tell.
+3. **Multi-hop loop, up to 4 hops.** A planner call reads the evidence so far (capped at 100K characters: pages the question names first, then the newest), states what is established and what is missing, and names the next entity or query. A name that matches several pages reads all of them, up to 4; a vaguer one is skipped.
 4. **Answer with an evidence chain.** One step per hop, each with a passage id and a verbatim quote.
-5. **Verification.** Every quote must be found in its cited passage, then an entailment check confirms the passages support the answer.
-6. **Fallback.** If the answer is missing or unsupported, re-ask once with all fictional pages in context. If that also fails, return "I don't know".
+5. **Verification.** Every step needs a citation and a quote of at least 3 words. The cited passage must be one the model was shown, and the quote must be found in that passage, not just anywhere. Then an entailment check confirms the cited passages support the answer.
+6. **Fallback.** If the answer is missing or unsupported, or the retrieval stage raised, re-ask once with all fictional pages in context. If that also fails, return "I don't know" with `mode` set to `abstain`, or `error` if the fallback itself raised.
 
-`answer()` never raises, retries with backoff on rate limits and timeouts, and builds its corpus and client once behind a lock, since it is called from 5 threads at once. The model is `gpt-4.1` throughout.
+Retries have a known ceiling: the SDK retries each request twice with a 45 s timeout, and the code retries a whole call three more times with jittered waits of about 5, 15 and 30 s, so one logical call makes at most 12 requests. The corpus and client are built once behind a lock, since `answer()` is called from 5 threads at once; a failed corpus build is remembered, so a bad path fails fast instead of rescanning 1 GB per question. The model is `gpt-4.1` throughout.
 
 ## What the data showed first
 
@@ -71,6 +87,7 @@ Plausible wrong answers sit one hop off: 1934 (a different school on the same is
 - **Retrieval plus a hop loop instead of sending all 28 pages every time.** Smaller prompts, and it still works if the fictional set grows. The full-context pass is kept as a second opinion before abstaining.
 - **Abstention signals are hints, never early returns.** The grader is strict in both directions, and the data has counterexamples: one infobox has an empty `sponsor` field while the body names the sponsor.
 - **Answers must be quoted and entailed**, because a fabricated fact costs as much as a wrong refusal.
+- **Infobox/body conflicts.** The answer and entailment prompts now share one rule: prefer the version another article confirms, otherwise the body text. It was added after the evaluation below and has not been measured yet.
 
 ## Evaluation
 
@@ -82,7 +99,7 @@ All numbers come from the same LLM grader (`src/evaluator.py`), 5 threads.
 | Tuning set (`dev_set.py`, 20 items) | 20/20 | about 40s |
 | Nine-category dev set (`dev_set_51.json`, 51 items) | 51/51 | 90s |
 
-The held-out set stayed encrypted during development; it was run once, at the end. Per-question results, including the four misses, are in `evaluation_results_20261005_124943.json`.
+The held-out set stayed encrypted during development; it was run once, at the end. These numbers were measured before the robustness changes described above (fallback on errors, stricter quote checks, the conflict rule, the planner cap); they have not been re-run since. Per-question results, including the four misses, are in `evaluation_results_20261005_124943.json`.
 
 The 51-item dev set by category:
 
@@ -102,7 +119,7 @@ Twenty-one of the 51 questions were added after the last code change and were ne
 
 ### How the dev sets were made
 
-I defined the question categories and traps, then had Claude generate questions and expected answers from the fictional pages. A script checks every expected answer against a verbatim quote from the source, and I reviewed the abstention cases by reading the source sentences.
+I defined the question categories and traps, then had Claude generate questions and expected answers from the fictional pages. A script checks every expected answer against a verbatim quote from the source, and against the cleaned text `answer()` actually reads, so an answer lost in wikitext cleaning shows up as a failed check. I reviewed the abstention cases by reading the source sentences.
 
 ## Setup
 
@@ -112,8 +129,9 @@ Requires Python 3.10+ and an OpenAI API key.
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# Data: ~1 GB. Point setup.py at a copy of enwiki-1gb.zip,
-# or place enwiki-1gb.xml in data/enwiki/ yourself.
+# Data: ~1 GB. Point setup.py at a copy of enwiki-1gb.zip; it puts the file at
+# data/enwiki/enwiki-1gb.xml (the one path every script reads, src/data_paths.py).
+# Or place enwiki-1gb.xml there yourself.
 DATA_DOWNLOAD_URL="https://…/enwiki-1gb.zip" python setup.py
 
 # API key: export it, or put it in src/.env (git-ignored)
@@ -130,34 +148,49 @@ python run_dev.py --json51   # 51 items, nine categories
 python verify_dev50.py       # re-check the dev set against the source pages
 ```
 
+`run_dev.py` exits non-zero on any wrong answer or any pipeline error, prints how many answers came from each `mode`, and lists every item where the LLM grader and a plain text match disagree, so a flaky grade is visible.
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest --cov --cov-branch
+```
+
+The suite runs offline in about a second: a synthetic XML file stands in for the dump, embeddings are a deterministic hash, and every LLM call is scripted. It covers the failure paths (rate limits, bad JSON from the model, embedding outages, a missing data file, a quote cited from the wrong passage, ambiguous entities) as well as the happy path. GitHub Actions runs it on every push and fails if branch coverage of `qa_agent.py` drops below 95%. The verify scripts need the real dump and are not covered.
+
 `python decrypt_and_evaluate.py` runs the held-out set and needs that set's password.
 
 ## Project layout
 
 | File | Purpose |
 |---|---|
-| `src/qa_agent.py` | The `answer()` pipeline. |
+| `src/qa_agent.py` | The `answer()` pipeline, and `load_source_pages()`, the one page parser the dev-set checks also use. |
+| `src/data_paths.py` | The data file's path, shared by every script. |
+| `tests/`, `.github/workflows/tests.yml` | Offline test suite and CI. |
 | `evaluation_results_20261005_124943.json` | Graded per-question output of the held-out run. |
 | `src/dev_set.py`, `src/dev_set_30.json`, `src/dev_set_51.json` | Dev questions with expected answers and source quotes. |
 | `src/run_dev.py` | Runs a dev set through the grader. |
 | `src/verify_dev30.py`, `src/verify_dev50.py` | Check the dev sets against the source pages. |
-| `src/needle_index.py` | Page extraction used by the verify scripts. Not imported by `qa_agent.py`. |
-| `src/retrieval.py`, `CONTRACT.md` | An earlier modular design and its working notes (written for several parallel Claude sessions). Not used by `qa_agent.py`. |
-| `src/evaluator.py`, `src/crypto_utils.py`, `src/decrypt_and_evaluate.py`, `data/encrypted_qa.json`, `setup.py` | Provided with the original task: LLM grader, encrypted held-out set, data download. |
+| `archive/` | An earlier modular design and its working notes (written for several parallel Claude sessions). Not imported or tested. |
+| `src/evaluator.py`, `src/crypto_utils.py`, `src/decrypt_and_evaluate.py`, `data/encrypted_qa.json` | Provided with the original task, unchanged: LLM grader, encrypted held-out set. |
+| `setup.py` | Provided with the task; changed to extract into `data/enwiki/`, where the other scripts read. |
 
 ## Limitations
 
 - Without the `xmlns` marker it would need a full-text index over all pages and a way to tell fictional from real.
 - Questions about real Wikipedia content get "I don't know" by design.
 - Each question costs several LLM calls.
-- There is no token-bucket rate limiter, only retries.
-- There is no explicit rule for infobox/body conflicts.
+- There is no token-bucket rate limiter, only bounded retries.
+- The conflict rule and the planner's 100K-character evidence cap are untested on the real data.
+- The grader is an LLM, so a rerun can move the score by a question or two; `run_dev.py` lists the disagreements with a text match rather than hiding them.
+- The held-out set has no "I don't know" items, so it doesn't measure abstention; only the dev sets do.
 - The dev questions and the solution rest on the same reading of the pages, so a perfect dev score overstates what to expect on unseen questions; the held-out 126/130 is the honest number.
 
 ## With more time
 
 - A rate limiter sized from the account's token limit.
-- Test a conflict rule on the dev set.
+- Measure the conflict rule and the planner cap on the dev sets and the held-out set.
 - Try a stronger model for the fallback step only, measured on the dev set.
 - Dev questions written by someone who has not seen the solution.
 

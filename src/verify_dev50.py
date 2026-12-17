@@ -20,10 +20,10 @@ import os
 import re
 import sys
 
-from needle_index import load_corpus, squash
+from data_paths import DATA_XML as DATA, missing_data_message
+from qa_agent import load_source_pages, squash
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.path.join(HERE, "..", "data", "enwiki", "enwiki-1gb.xml")
 IDK = "I don't know"
 WANT = {"easy_single_hop": 10, "mid_multi_hop_2": 10, "hard_multi_hop_3plus": 8, "implicit": 5,
         "long_rambling": 5, "idk_empty_field": 3, "idk_dangling_link": 3, "idk_near_miss": 4, "no_answer": 2}
@@ -50,9 +50,15 @@ def sentences(text):
 
 
 def main():
-    corpus = load_corpus(DATA)
-    page = {t: ws(a.text) for t, a in corpus.articles.items()}
-    raw = {t: a.text for t, a in corpus.articles.items()}
+    if not os.path.exists(DATA):
+        print(missing_data_message())
+        return 2
+    # Same parser as answer(): the raw wikitext for quote checks, and the cleaned text
+    # answer() actually reads, so an answer lost in cleaning shows up here.
+    sources = load_source_pages(DATA)
+    page = {t: ws(p.raw) for t, p in sources.items()}
+    raw = {t: p.raw for t, p in sources.items()}
+    clean = {t: squash(p.text) for t, p in sources.items()}
     items = json.load(open(os.path.join(HERE, "dev_set_51.json"), encoding="utf-8"))
     old30 = json.load(open(os.path.join(HERE, "dev_set_30.json"), encoding="utf-8"))
     from dev_set import DEV
@@ -87,6 +93,8 @@ def main():
         else:
             a = norm(strip_prefix(it["answer"]))
             check("answer text occurs in a supporting page", any(a in norm(page[p]) for p in pages), f"{iid}: {a}")
+            check("answer survives qa_agent's wikitext cleaning",
+                  any(a.replace(" ", "") in clean[p] for p in pages if p in clean), f"{iid}: {a}")
         if c in ("mid_multi_hop_2", "hard_multi_hop_3plus"):
             n = len(dict.fromkeys(h["from"] for h in it["chain"]))
             check("hop counts (2 for mid, 3-4 for hard)", n == 2 if c == "mid_multi_hop_2" else n in (3, 4), f"{iid}: {n}")

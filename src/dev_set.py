@@ -290,9 +290,11 @@ def _tokens(s: str) -> list[str]:
 
 
 def verify(dev: list[dict], corpus) -> list[str]:
-    """Return list of error strings. Empty list = pass."""
+    """corpus: {title: SourcePage} from qa_agent.load_source_pages.
+    Return list of error strings. Empty list = pass."""
     errs: list[str] = []
-    squashed = {t: corpus.squashed[t] for t in corpus.articles}
+    from qa_agent import squash
+    squashed = {t: squash(p.raw) for t, p in corpus.items()}
 
     def count(pred):
         return sum(1 for d in dev if pred(d))
@@ -353,9 +355,9 @@ def verify(dev: list[dict], corpus) -> list[str]:
 def _load_corpus_for_check(data_file: str | None = None):
     here = Path(__file__).resolve().parent
     sys.path.insert(0, str(here))
-    from needle_index import load_corpus
-    path = data_file or str(here.parent / "data" / "enwiki" / "enwiki-1gb.xml")
-    return load_corpus(path)
+    from data_paths import DATA_XML
+    from qa_agent import load_source_pages
+    return load_source_pages(data_file or DATA_XML)
 
 
 if __name__ == "__main__":

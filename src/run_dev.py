@@ -10,15 +10,39 @@
 """
 import json
 import os
+import re
 import sys
+import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
+from data_paths import DATA_XML as DATA, missing_data_message
 from evaluator import Evaluator
-from qa_agent import answer
+from qa_agent import answer_detailed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.path.join(HERE, "..", "data", "enwiki", "enwiki-1gb.xml")
+
+
+class RecordingAnswer:
+    """answer() for the evaluator that also keeps each question's AnswerResult,
+    so a pipeline error can't pass for an "I don't know"."""
+
+    def __init__(self):
+        self.results = {}
+        self._lock = threading.Lock()
+
+    def __call__(self, question, file_path):
+        result = answer_detailed(question, file_path)
+        with self._lock:
+            self.results[question] = result
+        return result.text
+
+
+def normalized_match(expected, actual):
+    """A grader-free check: does the expected answer's text appear in the actual answer?"""
+    norm = lambda s: " ".join(re.findall(r"[a-z0-9]+", s.lower()))
+    e, a = norm(expected), norm(actual)
+    return bool(e) and e in a
 
 
 def load(args):
@@ -40,10 +64,14 @@ def load(args):
 
 
 def main():
+    if not os.path.exists(DATA):
+        print(missing_data_message())
+        return 2
     items = load(sys.argv[1:])
     by_q = {i["question"]: i for i in items}
+    recorder = RecordingAnswer()
     start = time.time()
-    summary = Evaluator(items, verbose=False).run_evaluation(answer, DATA, max_workers=5)
+    summary = Evaluator(items, verbose=False).run_evaluation(recorder, DATA, max_workers=5)
     elapsed = time.time() - start
 
     groups = defaultdict(lambda: [0, 0])
@@ -65,10 +93,41 @@ def main():
         print(f"  {g:<28} {c}/{n}")
     slow = sorted(summary["detailed_results"], key=lambda r: -r.get("time", 0))[:3]
     print("slowest: " + ", ".join(f"{r.get('time', 0):.0f}s" for r in slow))
+    modes = Counter(r.mode for r in recorder.results.values())
+    print("modes: " + ", ".join(f"{m} {n}" for m, n in sorted(modes.items())))
+    errored = {q: r for q, r in recorder.results.items() if r.error}
+    degraded = sum(1 for r in recorder.results.values() if r.degraded)
+    if degraded:
+        print(f"degraded (BM25 only): {degraded}")
+
+    # The grader is an LLM; list where it disagrees with a plain text match so a
+    # flaky grade is visible instead of silently moving the score.
+    disagree = []
+    for r in summary["detailed_results"]:
+        item = by_q[r["question"]]
+        if item["answer"] == "I don't know":
+            continue
+        text_ok = normalized_match(item["answer"], str(r.get("actual", "")))
+        if text_ok != bool(r.get("is_correct")):
+            disagree.append((item, r, text_ok))
+    for item, r, text_ok in disagree:
+        print(f"\n[GRADER vs TEXT MATCH] grader={'correct' if r.get('is_correct') else 'wrong'} "
+              f"text_match={text_ok}")
+        print(f"  Q: {item['question'][:200]}")
+        print(f"  expected: {item['answer']}   got: {r.get('actual')}")
+
+    for q, res in errored.items():
+        print(f"\n[PIPELINE ERROR] mode={res.mode} error={res.error}")
+        print(f"  Q: {q[:200]}")
 
     for item, r in fails:
-        kind = "FALSE IDK" if "don't know" in str(r.get("actual", "")).lower() else \
-               ("FABRICATED" if item["answer"] == "I don't know" else "WRONG FACT")
+        res = recorder.results.get(r["question"])
+        if res is not None and res.error:
+            kind = f"PIPELINE ERROR -> {res.mode}"
+        elif "don't know" in str(r.get("actual", "")).lower():
+            kind = "FALSE IDK"
+        else:
+            kind = "FABRICATED" if item["answer"] == "I don't know" else "WRONG FACT"
         print(f"\n[{kind}] {item['group']}")
         print(f"  Q: {item['question'][:200]}")
         print(f"  expected: {item['answer']}")
@@ -76,7 +135,7 @@ def main():
         print(f"  grader:   {r.get('grading_reason', '')}")
         if item["trap"]:
             print(f"  trap:     {item['trap'][:200]}")
-    return 0 if not fails else 1
+    return 0 if not fails and not errored else 1
 
 
 if __name__ == "__main__":

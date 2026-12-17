@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+branch = true
+source = ["src", "setup"]
+omit = ["src/evaluator.py", "src/crypto_utils.py", "src/decrypt_and_evaluate.py", "src/dev_set.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
